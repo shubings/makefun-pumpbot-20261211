@@ -218,8 +218,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
 
   /** Window stats over the last p.win slots of a tape. */
   const winStats = (tape: Tape, slotNow: number) => {
-    let buySum = 0;
-    let sellSum = 0;
+    let buySol = 0;
+    let sellSol = 0;
     let buys = 0;
     let startPrice = -1;
     let high = 0;
@@ -232,16 +232,16 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       }
       if (startPrice < 0) startPrice = trade.price;
       if (trade.buy) {
-        buySum += trade.sol;
+        buySol += trade.sol;
         buys++;
         perUser.set(trade.user, (perUser.get(trade.user) ?? 0) + trade.sol);
-      } else sellSum += trade.sol;
+      } else sellSol += trade.sol;
       if (trade.price > high) high = trade.price;
       last = trade.price;
     }
     let top = 0;
     for (const v of perUser.values()) if (v > top) top = v;
-    return { buySum, sellSum, buys, buyers: perUser.size, net: buySum - sellSum, startPrice, high, last, top };
+    return { buySol, sellSol, buys, buyers: perUser.size, net: buySol - sellSol, startPrice, high, last, top };
   };
 
   const netFlow = (tape: Tape, slotNow: number, w: number): number => {

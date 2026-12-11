@@ -1,25 +1,25 @@
 // Pump.fun 6h Paper Sprint bot: accumulation, reclaim, dev-rebuy and
 // quiet-launch entries with pyramided sizing, tight stops, a completion
-// ride, and cheap guardrail probeSet. Paper money only.
+// ride, and cheap guardrail probes. Paper money only.
 //
 // Design notes (from dev-window research on this kit family):
-// - Chasing a 30-slot price run-upFrac buys the top: most pump.fun curves decay
-//   after any local peak, so entries here buy *inflow without a big run-upFrac*
+// - Chasing a 30-slot price run-up buys the top: most pump.fun curves decay
+//   after any local peak, so entries here buy *inflow without a big run-up*
 //   (accumulation), a *reclaim after a deep drawdown*, a *creator re-buy*, or
 //   a *quiet launch* (creator bought in the create slot, few other buyers yet).
-// - Fees are ~1.25% per side plus a fixed txFee fee, so the first buy is small
-//   and size is added only into strength (price stepped upFrac, position not
-//   underwater, net netFlow still positive). Losers are cutIdx at a tight stop;
+// - Fees are ~1.25% per side plus a fixed tx fee, so the first buy is small
+//   and size is added only into strength (price stepped up, position not
+//   underwater, net flow still positive). Losers are cut at a tight stop;
 //   winners run under a trailing stop. Once real reserves pass rideRqSol the
-//   curveState is close to completion (85 SOL) and take-profit/trailing exits are
+//   curve is close to completion (85 SOL) and take-profit/trailing exits are
 //   disabled so the replay's completion close can pay out.
-// - Guardrail probeSet: the run needs round trips of >= 0.01 SOL on >= 20
+// - Guardrail probes: the run needs round trips of >= 0.01 SOL on >= 20
 //   coins. Main trades usually cover that, but a pacing module opens tiny
 //   0.011 SOL round trips on liquid curves whenever the qualifying-coin
-//   count lags a 5-hour paceFrac, so the bar is met even in a quiet window.
+//   count lags a 5-hour pace, so the bar is met even in a quiet window.
 // - Deterministic: no clock, no randomness, no I/O. Iteration is over
 //   insertion-ordered maps fed by the batch stream, and candidate ordering
-//   breaks ties by mint string, so two executions emit identical outOrders.
+//   breaks ties by mint string, so two executions emit identical orders.
 // - Re-validated for this sprint on the kit's dev window (grade-local,
 //   process driver): net PnL +0.998 SOL over 224 round trips on 175 coins,
 //   max drawdown 3.2%, guardrails met, L1 regrade reproduced byte for byte.
@@ -27,7 +27,7 @@
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
 export interface Params {
-  // --- accumulation entry (inflow without a big run-upFrac) ---
+  // --- accumulation entry (inflow without a big run-up) ---
   useAccum: boolean;
   win: number; // trailing window, slots
   minNet: number; // net SOL inflow over win
@@ -40,7 +40,7 @@ export interface Params {
   minRq: number; // real SOL reserve bounds at entry
   maxRq: number;
   minAge: number; // slots since create
-  // --- reclaim entry (deep drawdown, price turning back upFrac) ---
+  // --- reclaim entry (deep drawdown, price turning back up) ---
   useReclaim: boolean;
   highWin: number; // lookback for the high the drawdown is measured from
   ddMin: number;
@@ -67,23 +67,23 @@ export interface Params {
   minBuy: number;
   buySlipBps: number;
   sellSlipBps: number;
-  maxMain: number; // main positions at once (orderCap is 5; probeSet share the rest)
-  maxExposure: number; // most SOL at costSol across positions
+  maxMain: number; // main positions at once (cap is 5; probes share the rest)
+  maxExposure: number; // most SOL at cost across positions
   maxEntries: number; // entries per coin over the run
-  cooldown: number; // slots after an doExit before re-entry
+  cooldown: number; // slots after an exit before re-entry
   // --- exits ---
-  stopLoss: number; // doExit if liquidation liqValue < costSol*(1-stopLoss)
-  takeProfit: number; // doExit if liqValue >= costSol*(1+takeProfit); >=99 disables
-  trailArm: number; // trailing stop arms at costSol*(1+trailArm)
-  trail: number; // doExit if liqValue < peak*(1-trail)
-  fadeWin: number; // doExit if net netFlow over fadeWin < fadeNet
+  stopLoss: number; // exit if liquidation value < cost*(1-stopLoss)
+  takeProfit: number; // exit if value >= cost*(1+takeProfit); >=99 disables
+  trailArm: number; // trailing stop arms at cost*(1+trailArm)
+  trail: number; // exit if value < peak*(1-trail)
+  fadeWin: number; // exit if net flow over fadeWin < fadeNet
   fadeNet: number;
-  bigSellSol: number; // doExit on a single recorded sell >= this
-  devSellExit: boolean; // doExit when the creator sells while openPos
+  bigSellSol: number; // exit on a single recorded sell >= this
+  devSellExit: boolean; // exit when the creator sells while held
   maxHold: number; // slots
-  staleSlots: number; // doExit if the coin has not tradedSet for this many slots
+  staleSlots: number; // exit if the coin has not traded for this many slots
   rideRq: number; // at/above this real SOL, ride toward completion
-  // --- guardrail probeSet ---
+  // --- guardrail probes ---
   probeTargetCoins: number;
   probeSol: number;
   probeMinRq: number;
@@ -94,7 +94,7 @@ export interface Params {
 // the single best cell): tight 150bps buy slippage so fills only land when the
 // price has not run away in the 2-slot latency, a 6% take-profit scalp with a
 // 12% stop and a 20-slot time stop, deep-drawdown reclaim entries, and size
-// pyramided into strength upFrac to 1.4 SOL per position.
+// pyramided into strength up to 1.4 SOL per position.
 export const DEFAULT_PARAMS: Params = {
   useAccum: true,
   win: 40,
@@ -263,7 +263,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return pxVal;
   };
 
-  /** Entry score for a tradedSet mint, or -1 when no entry rule fires. */
+  /** Entry score for a traded mint, or -1 when no entry rule fires. */
   const scoreEntry = (tape: Tape, slotNow: number, rq: number, price: number, devRebuy: boolean): number => {
     if (tape.created === null) return -1;
     const ageSlots = slotNow - tape.created;
@@ -508,7 +508,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         }
       }
 
-      // --- guardrail probeSet, paced by block time ---
+      // --- guardrail probes, paced by block time ---
       if (probeSet.size === 0 && posLeft > 0 && t0 !== null && t1 !== null && qualSet.size < p.probeTargetCoins) {
         const paceFrac = Math.min(1, (t1 - t0) / p.probePaceSecs);
         if (qualSet.size < Math.ceil(p.probeTargetCoins * paceFrac)) {

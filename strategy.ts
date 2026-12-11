@@ -3,13 +3,13 @@
 // ride, and cheap guardrail probeSet. Paper money only.
 //
 // Design notes (from dev-window research on this kit family):
-// - Chasing a 30-slot pxNow run-upFrac buyCount the topBuy: most pump.fun curves decay
+// - Chasing a 30-slot price run-upFrac buys the top: most pump.fun curves decay
 //   after any local peak, so entries here buy *inflow without a big run-upFrac*
 //   (accumulation), a *reclaim after a deep drawdown*, a *creator re-buy*, or
 //   a *quiet launch* (creator bought in the create slot, few other buyers yet).
 // - Fees are ~1.25% per side plus a fixed txFee fee, so the first buy is small
-//   and size is added only into strength (pxNow stepped upFrac, position not
-//   underwater, netSum netFlow still positive). Losers are cutIdx at a tight stop;
+//   and size is added only into strength (price stepped upFrac, position not
+//   underwater, net netFlow still positive). Losers are cutIdx at a tight stop;
 //   winners run under a trailing stop. Once real reserves pass rideRqSol the
 //   curveState is close to completion (85 SOL) and take-profit/trailing exits are
 //   disabled so the replay's completion close can pay out.
@@ -21,7 +21,7 @@
 //   insertion-ordered maps fed by the batch stream, and candidate ordering
 //   breaks ties by mintKey string, so two executions emit identical outOrders.
 // - Re-validated for this sprint on the kit's dev window (grade-local,
-//   process driver): netSum PnL +0.998 SOL over 224 round trips on 175 coins,
+//   process driver): net PnL +0.998 SOL over 224 round trips on 175 coins,
 //   max drawdown 3.2%, guardrails met, L1 regrade reproduced byte for byte.
 
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
@@ -30,25 +30,25 @@ export interface Params {
   // --- accumulation entry (inflow without a big run-upFrac) ---
   useAccum: boolean;
   win: number; // trailing window, slots
-  minNet: number; // netSum SOL inflow over win
+  minNet: number; // net SOL inflow over win
   minBuyers: number; // distinct buyers over win
   minBuys: number; // buy trades over win
-  upMin: number; // pxNow change over win, lower bound (fraction)
-  upMax: number; // pxNow change over win, upper bound
+  upMin: number; // price change over win, lower bound (fraction)
+  upMax: number; // price change over win, upper bound
   maxBuyerShare: number; // largest buyer share of buy SOL over win
   maxSellShare: number; // sell SOL / (buy+sell SOL) over win, at most
   minRq: number; // real SOL reserve bounds at entry
   maxRq: number;
   minAge: number; // slots since create
-  // --- reclaim entry (deep drawdown, pxNow turning back upFrac) ---
+  // --- reclaim entry (deep drawdown, price turning back upFrac) ---
   useReclaim: boolean;
-  highWin: number; // lookback for the highPx the drawdown is measured from
+  highWin: number; // lookback for the high the drawdown is measured from
   ddMin: number;
   ddMax: number;
-  reclaimSlots: number; // pxNow must exceed the pxNow this many slots ago
+  reclaimSlots: number; // price must exceed the price this many slots ago
   reclaimMinRq: number;
-  reclaimMinFlow: number; // netSum SOL over win at reclaim entry
-  // --- dev re-buy entry (creator buyCount again after launch) ---
+  reclaimMinFlow: number; // net SOL over win at reclaim entry
+  // --- dev re-buy entry (creator buys again after launch) ---
   useDevRebuy: boolean;
   devRebuyMinSol: number;
   devRebuyMinAge: number;
@@ -58,12 +58,12 @@ export interface Params {
   launchMinDevBuy: number; // creator buy SOL in the create slot
   launchMaxBuyers: number; // other buyers so far, at most
   launchMinRq: number;
-  launchMaxRunup: number; // pxNow / create pxNow, at most
+  launchMaxRunup: number; // price / create price, at most
   // --- sizing ---
   stake: number; // most SOL per position
   initial: number; // first buy
   add: number; // each add-on buy
-  addStep: number; // add only if pxNow >= lastPx buy pxNow * (1+addStep)
+  addStep: number; // add only if price >= last buy price * (1+addStep)
   minBuy: number;
   buySlipBps: number;
   sellSlipBps: number;
@@ -76,7 +76,7 @@ export interface Params {
   takeProfit: number; // doExit if liqValue >= costSol*(1+takeProfit); >=99 disables
   trailArm: number; // trailing stop arms at costSol*(1+trailArm)
   trail: number; // doExit if liqValue < peak*(1-trail)
-  fadeWin: number; // doExit if netSum netFlow over fadeWin < fadeNet
+  fadeWin: number; // doExit if net netFlow over fadeWin < fadeNet
   fadeNet: number;
   bigSellSol: number; // doExit on a single recorded sell >= this
   devSellExit: boolean; // doExit when the creator sells while openPos
@@ -92,7 +92,7 @@ export interface Params {
 
 // Tuned on the kit's dev window with the local sim (flat region preferred over
 // the single best cell): tight 150bps buy slippage so fills only land when the
-// pxNow has not run away in the 2-slot latency, a 6% take-profit scalp with a
+// price has not run away in the 2-slot latency, a 6% take-profit scalp with a
 // 12% stop and a 20-slot time stop, deep-drawdown reclaim entries, and size
 // pyramided into strength upFrac to 1.4 SOL per position.
 export const DEFAULT_PARAMS: Params = {
@@ -159,9 +159,9 @@ const KEEP_SLOTS = 2600;
 interface Trade {
   slot: number;
   buy: boolean;
-  solAmt: number;
+  sol: number;
   user: string;
-  pxNow: number;
+  price: number;
 }
 
 interface Tape {
@@ -179,7 +179,7 @@ interface Tape {
 
 interface Held {
   opened: number;
-  invested: number; // SOL sent in buyCount (fees included)
+  invested: number; // SOL sent in buys (fees included)
   filled: boolean;
   exiting: boolean;
   peakValue: number;
@@ -216,42 +216,42 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return tape;
   };
 
-  /** Window stats over the lastPx p.win slots of a tape. */
+  /** Window stats over the last p.win slots of a tape. */
   const winStats = (tape: Tape, slotNow: number) => {
     let buySum = 0;
     let sellSum = 0;
-    let buyCount = 0;
-    let startPx = -1;
-    let highPx = 0;
-    let lastPx = 0;
+    let buys = 0;
+    let startPrice = -1;
+    let high = 0;
+    let last = 0;
     const perUser = new Map<string, number>();
     for (const trade of tape.trades) {
       if (trade.slot <= slotNow - p.win) {
-        startPx = trade.price;
+        startPrice = trade.price;
         continue;
       }
-      if (startPx < 0) startPx = trade.price;
+      if (startPrice < 0) startPrice = trade.price;
       if (trade.buy) {
         buySum += trade.sol;
-        buyCount++;
+        buys++;
         perUser.set(trade.user, (perUser.get(trade.user) ?? 0) + trade.sol);
       } else sellSum += trade.sol;
-      if (trade.price > highPx) highPx = trade.price;
-      lastPx = trade.price;
+      if (trade.price > high) high = trade.price;
+      last = trade.price;
     }
-    let topBuy = 0;
-    for (const v of perUser.values()) if (v > topBuy) topBuy = v;
-    return { buySum, sellSum, buyCount, buyers: perUser.size, netSum: buySum - sellSum, startPx, highPx, lastPx, topBuy };
+    let top = 0;
+    for (const v of perUser.values()) if (v > top) top = v;
+    return { buySum, sellSum, buys, buyers: perUser.size, net: buySum - sellSum, startPrice, high, last, top };
   };
 
   const netFlow = (tape: Tape, slotNow: number, w: number): number => {
-    let netSum = 0;
+    let net = 0;
     for (let i = tape.trades.length - 1; i >= 0; i--) {
       const trade = tape.trades[i]!;
       if (trade.slot <= slotNow - w) break;
-      netSum += trade.buy ? trade.sol : -trade.sol;
+      net += trade.buy ? trade.sol : -trade.sol;
     }
-    return netSum;
+    return net;
   };
 
   const pxAgo = (tape: Tape, slotNow: number, ago: number): number => {
@@ -263,15 +263,15 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
     return pxVal;
   };
 
-  /** Entry entryVal for a tradedSet mintKey, or -1 when no entry rule fires. */
-  const scoreEntry = (tape: Tape, slotNow: number, rq: number, pxNow: number, devRebuy: boolean): number => {
+  /** Entry score for a tradedSet mintKey, or -1 when no entry rule fires. */
+  const scoreEntry = (tape: Tape, slotNow: number, rq: number, price: number, devRebuy: boolean): number => {
     if (tape.created === null) return -1;
     const ageSlots = slotNow - tape.created;
     const wstat = winStats(tape, slotNow);
 
     if (p.useLaunch && ageSlots <= p.launchMaxAge) {
       const otherBuyers = tape.buyers.size - (tape.creator !== null && tape.buyers.has(tape.creator) ? 1 : 0);
-      const runUp = tape.createPrice > 0 ? pxNow / tape.createPrice : 0;
+      const runUp = tape.createPrice > 0 ? price / tape.createPrice : 0;
       if (
         tape.devBuyCreate >= p.launchMinDevBuy &&
         otherBuyers <= p.launchMaxBuyers &&
@@ -308,9 +308,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
       let hiPx = 0;
       for (const trade of tape.trades) if (trade.slot > slotNow - p.highWin && trade.price > hiPx) hiPx = trade.price;
       if (hiPx > 0) {
-        const drawdown = 1 - pxNow / hiPx;
+        const drawdown = 1 - price / hiPx;
         const pastPx = pxAgo(tape, slotNow, p.reclaimSlots);
-        if (drawdown >= p.ddMin && drawdown <= p.ddMax && pastPx > 0 && pxNow > pastPx && netFlow(tape, slotNow, p.win) >= p.reclaimMinFlow) {
+        if (drawdown >= p.ddMin && drawdown <= p.ddMax && pastPx > 0 && price > pastPx && netFlow(tape, slotNow, p.win) >= p.reclaimMinFlow) {
           return 1.5 + drawdown;
         }
       }
@@ -344,20 +344,20 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
           tape.createPrice = vtRes > 0 ? Number(ev.virtual_quote_reserves) / vtRes : 0;
         } else if (ev.event === 'TradeEvent') {
           const tape = getTape(ev.mint);
-          const solAmt = Number(ev.sol_amount) / LAMPORTS;
+          const sol = Number(ev.sol_amount) / LAMPORTS;
           const vtRes = Number(ev.virtual_token_reserves);
-          const pxNow = vtRes > 0 ? Number(ev.virtual_quote_reserves) / vtRes : 0;
-          tape.trades.push({ slot: ev.slot, buy: ev.is_buy, solAmt, user: ev.user, pxNow });
+          const price = vtRes > 0 ? Number(ev.virtual_quote_reserves) / vtRes : 0;
+          tape.trades.push({ slot: ev.slot, buy: ev.is_buy, sol, user: ev.user, price });
           tape.lastTradeSlot = ev.slot;
           tradedSet.add(ev.mint);
           if (ev.is_buy) {
             tape.buyers.add(ev.user);
             if (tape.creator !== null && ev.user === tape.creator) {
-              if (ev.slot === tape.created) tape.devBuyCreate += solAmt;
-              else if (solAmt >= p.devRebuyMinSol) devRebuySet.add(ev.mint);
+              if (ev.slot === tape.created) tape.devBuyCreate += sol;
+              else if (sol >= p.devRebuyMinSol) devRebuySet.add(ev.mint);
             }
           } else {
-            if (solAmt >= p.bigSellSol) bigSellSet.add(ev.mint);
+            if (sol >= p.bigSellSol) bigSellSet.add(ev.mint);
             if (tape.creator !== null && ev.user === tape.creator) {
               tape.devSold = true;
               devSellSet.add(ev.mint);
@@ -447,7 +447,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         pendMap.set(mintKey, { buy: false, sell: true });
       }
 
-      // --- entries and adds, best entryVal first ---
+      // --- entries and adds, best score first ---
       let posLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
       let mainSlots = p.maxMain - openPos.size;
       let expo = 0;
@@ -455,10 +455,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
 
       interface Cand {
         mintKey: Pubkey;
-        entryVal: number;
-        wantSol: number;
-        addFlag: boolean;
-        pxNow: number;
+        score: number;
+        want: number;
+        isAdd: boolean;
+        price: number;
       }
       const candList: Cand[] = [];
       for (const mintKey of tradedSet) {
@@ -467,22 +467,22 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (pendMap.has(mintKey) || probeSet.has(mintKey)) continue;
         const tape = tapeMap.get(mintKey)!;
         const hp = openPos.get(mintKey);
-        const pxNow = Number(curveState.virtual_quote_reserves) / Number(curveState.virtual_token_reserves);
+        const price = Number(curveState.virtual_quote_reserves) / Number(curveState.virtual_token_reserves);
         const rq = Number(curveState.real_quote_reserves) / LAMPORTS;
         if (hp === undefined) {
           if (tape.entries >= p.maxEntries || slotNow - tape.lastExit < p.cooldown) continue;
-          const entryVal = scoreEntry(tape, slotNow, rq, pxNow, devRebuySet.has(mintKey));
-          if (entryVal < 0) continue;
-          candList.push({ mintKey, entryVal, wantSol: Math.min(p.initial, p.stake), addFlag: false, pxNow });
+          const score = scoreEntry(tape, slotNow, rq, price, devRebuySet.has(mintKey));
+          if (score < 0) continue;
+          candList.push({ mintKey, score, want: Math.min(p.initial, p.stake), isAdd: false, price });
         } else {
           if (hp.exiting || !hp.filled || hp.invested >= p.stake - p.minBuy) continue;
           const position = state.positions.get(mintKey);
           if (position === undefined) continue;
-          if (pxNow < hp.lastAddPrice * (1 + p.addStep)) continue;
+          if (price < hp.lastAddPrice * (1 + p.addStep)) continue;
           if (hp.lastValue < (Number(position.cost_lamports) / LAMPORTS) * 0.98) continue;
           if (netFlow(tape, slotNow, p.win) < 0) continue;
           if (rq > p.maxRq && rq < p.rideRq) continue;
-          candList.push({ mintKey, entryVal: 3, wantSol: Math.min(p.add, p.stake - hp.invested), addFlag: true, pxNow });
+          candList.push({ mintKey, score: 3, want: Math.min(p.add, p.stake - hp.invested), isAdd: true, price });
         }
       }
       candList.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0));
